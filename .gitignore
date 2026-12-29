@@ -1,0 +1,13 @@
+build/
+.dart_tool/
+.flutter-plugins*
+/android/
+/ios/
+/web/
+/windows/
+/macos/
+/linux/
+*.jks
+*.keystore
+key.properties
+.env

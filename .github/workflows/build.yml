@@ -1,0 +1,131 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.4'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+      - run: flutter pub get
+      - run: cat pubspec.lock
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test
+
+  android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+      # Keeps the signing key stable so a new APK installs over the old one.
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: minute-debug-keystore-v1 }
+      - run: tool/prepare_platform.sh android
+      - run: flutter build apk --release
+      - run: cp build/app/outputs/flutter-apk/app-release.apk MINUTE-android.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: android, path: MINUTE-android.apk }
+
+  web:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+      - run: tool/prepare_platform.sh web
+      - run: flutter build web --release --no-web-resources-cdn
+      - run: cd build/web && zip -qr ../../MINUTE-web.zip .
+      - uses: actions/upload-artifact@v4
+        with: { name: web, path: MINUTE-web.zip }
+
+  linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+      - run: tool/prepare_platform.sh linux
+      - run: flutter build linux --release
+      - run: cp platform_assets/linux/minute.png build/linux/x64/release/bundle/ && tar -czf MINUTE-linux.tar.gz -C build/linux/x64/release/bundle .
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: MINUTE-linux.tar.gz }
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+      - run: tool/prepare_platform.sh windows
+        shell: bash
+      - run: flutter build windows --release
+      - run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath MINUTE-windows.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: MINUTE-windows.zip }
+
+  # macOS runners cost 10x the minutes on private repos, so Apple builds run on
+  # demand: "Run workflow", a v* tag, or "[apple]" in the commit message.
+  apple:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[apple]')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+      - run: tool/prepare_platform.sh macos
+      - run: flutter build macos --release
+      - run: ditto -c -k --keepParent build/macos/Build/Products/Release/minute.app MINUTE-macos.zip
+      - run: tool/prepare_platform.sh ios
+      - run: flutter build ios --release --no-codesign
+      - name: Package unsigned IPA
+        run: mkdir Payload && cp -R build/ios/iphoneos/Runner.app Payload/ && zip -qr MINUTE-ios-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple
+          path: |
+            MINUTE-macos.zip
+            MINUTE-ios-unsigned.ipa
+
+  # Puts the builds on the Releases page, the easiest place to download on a phone.
+  publish:
+    needs: [android, web, linux, windows, apple]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.android.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || gh release create latest --prerelease --title "Latest build" --notes "Automatic build of main" --target "$GITHUB_SHA"
+          gh release upload latest out/* --clobber
+          gh release edit latest --notes "Built from $GITHUB_SHA"
